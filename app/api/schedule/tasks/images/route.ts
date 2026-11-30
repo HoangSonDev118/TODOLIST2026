@@ -18,56 +18,55 @@ function getScopeKey(scope: ScheduleScope | undefined, ownerId: number | null): 
 }
 
 async function ensureTable(): Promise<void> {
-  // Create table if not exists (for fresh installations)
-  await sql`CREATE TABLE IF NOT EXISTS schedule_task_images (
-    id BIGSERIAL PRIMARY KEY,
-    scope_key TEXT NOT NULL,
-    task_id BIGINT NOT NULL,
-    image_url TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
-  )`;
-
   // =====================================================
-  // MIGRATION: Handle old table schema with image_data column
-  // The old table might have: id, scope_key, task_id, image_data (NOT NULL), created_at
-  // New schema needs: id, scope_key, task_id, image_url (NOT NULL), created_at
+  // STRATEGY: Check current schema and recreate if needed
+  // The old table might have 'image_data' column instead of 'image_url'
   // =====================================================
   
-  // Step 1: Check if image_data column exists and needs migration
-  const columns = await sql`
-    SELECT column_name FROM information_schema.columns 
-    WHERE table_name = 'schedule_task_images' 
-    AND column_name IN ('image_data', 'image_url')
-  ` as Array<{ column_name: string }>;
+  const tableInfo = await sql`
+    SELECT column_name, data_type, is_nullable 
+    FROM information_schema.columns 
+    WHERE table_name = 'schedule_task_images'
+    ORDER BY ordinal_position
+  ` as Array<{ column_name: string; data_type: string; is_nullable: string }>;
   
-  const columnNames = columns.map(c => c.column_name);
-  const hasImageData = columnNames.includes('image_data');
-  const hasImageUrl = columnNames.includes('image_url');
-
-  if (hasImageData && !hasImageUrl) {
-    // Old schema: has image_data but no image_url
-    console.log('[Images Migration] Migrating from image_data to image_url...');
+  const columns = tableInfo.map(row => row.column_name);
+  const hasImageUrl = columns.includes('image_url');
+  const hasImageData = columns.includes('image_data');
+  
+  console.log('[Images] Current table columns:', columns);
+  
+  if (tableInfo.length > 0 && !hasImageUrl) {
+    // Table exists but has WRONG schema (old image_data column)
+    // Drop and recreate with correct schema
+    console.log('[Images] Detected old schema, recreating table...');
     
-    // 1. Add image_url column (nullable first)
-    await sql`ALTER TABLE schedule_task_images ADD COLUMN image_url TEXT`;
+    await sql`DROP TABLE schedule_task_images CASCADE`;
     
-    // 2. Copy data from image_data to image_url if possible, else set empty
-    await sql`UPDATE schedule_task_images SET image_url = COALESCE(image_data::text, '')`;
+    await sql`CREATE TABLE schedule_task_images (
+      id BIGSERIAL PRIMARY KEY,
+      scope_key TEXT NOT NULL,
+      task_id BIGINT NOT NULL,
+      image_url TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
+    )`;
     
-    // 3. Drop the old image_data column
-    await sql`ALTER TABLE schedule_task_images DROP COLUMN image_data`;
-    
-    // 4. Set NOT NULL constraint on image_url
-    await sql`UPDATE schedule_task_images SET image_url = '' WHERE image_url IS NULL`;
-    await sql`ALTER TABLE schedule_task_images ALTER COLUMN image_url SET NOT NULL`;
-    
-    console.log('[Images Migration] Migration completed successfully.');
-  } else if (!hasImageUrl) {
-    // Table exists but missing image_url (and no image_data)
-    await sql`ALTER TABLE schedule_task_images ADD COLUMN image_url TEXT NOT NULL DEFAULT ''`;
+    console.log('[Images] Table recreated with correct schema.');
+  } else if (tableInfo.length === 0) {
+    // Table doesn't exist, create it
+    await sql`CREATE TABLE schedule_task_images (
+      id BIGSERIAL PRIMARY KEY,
+      scope_key TEXT NOT NULL,
+      task_id BIGINT NOT NULL,
+      image_url TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
+    )`;
+    console.log('[Images] Table created.');
   }
-
+  // else: Table exists with correct schema, nothing to do
+  
   await sql`CREATE INDEX IF NOT EXISTS schedule_task_images_task_idx ON schedule_task_images(scope_key, task_id, created_at ASC)`;
 }
 
