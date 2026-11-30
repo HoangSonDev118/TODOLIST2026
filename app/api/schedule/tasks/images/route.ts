@@ -81,21 +81,38 @@ export async function POST(request: Request) {
   }
 
   try {
+    // Verify task exists before inserting (better error message)
+    const taskCheck = await sql`SELECT id FROM schedule_task_entries WHERE scope_key = ${scopeKey} AND id = ${body.taskId} LIMIT 1`;
+    if ((taskCheck as Array<{ id: number }>).length === 0) {
+      console.error("[Images API] Task not found for image save:", { scopeKey, taskId: body.taskId });
+      return Response.json({ 
+        error: `Task không tồn tại (scope_key: ${scopeKey}, task_id: ${body.taskId}). Vui lòng tải lại trang.` 
+      }, { status: 404 });
+    }
+
     const rows = (await sql`INSERT INTO schedule_task_images (scope_key, task_id, image_url) VALUES (${scopeKey}, ${body.taskId}, ${imageUrl}) RETURNING id, task_id, image_url, created_at`) as ImageRow[];
     const savedImage = rows[0];
     if (!savedImage) {
       return Response.json({ error: "Failed to save image." }, { status: 500 });
     }
+    console.log("[Images API] Image saved successfully:", { id: savedImage.id, taskId: body.taskId, scopeKey });
     return Response.json({
       id: Number(savedImage.id),
       imageUrl: savedImage.image_url,
       createdAt: new Date(savedImage.created_at).toISOString(),
     });
   } catch (error) {
+    console.error("[Images API] Error saving image:", { 
+      scopeKey, 
+      taskId: body.taskId, 
+      error: error instanceof Error ? error.message : String(error) 
+    });
     if (error instanceof Error && /foreign key/i.test(error.message)) {
-      return Response.json({ error: "Task not found." }, { status: 404 });
+      return Response.json({ error: "Task không tồn tại hoặc đã bị xóa. Vui lòng tải lại trang." }, { status: 404 });
     }
-    throw error;
+    return Response.json({ 
+      error: `Lỗi database: ${error instanceof Error ? error.message : "Unknown error"}` 
+    }, { status: 500 });
   }
 }
 
