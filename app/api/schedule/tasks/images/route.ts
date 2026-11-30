@@ -26,6 +26,14 @@ async function ensureTable(): Promise<void> {
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
   )`;
+  
+  // Migration: Add missing columns if table was created with old schema
+  try {
+    await sql`ALTER TABLE schedule_task_images ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT ''`;
+  } catch {
+    // Column might already exist or have different constraints, ignore
+  }
+  
   await sql`CREATE INDEX IF NOT EXISTS schedule_task_images_task_idx ON schedule_task_images(scope_key, task_id, created_at ASC)`;
 }
 
