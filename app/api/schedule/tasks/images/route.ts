@@ -17,57 +17,103 @@ function getScopeKey(scope: ScheduleScope | undefined, ownerId: number | null): 
   return null;
 }
 
-async function ensureTable(): Promise<void> {
-  // =====================================================
-  // STRATEGY: Check current schema and recreate if needed
-  // The old table might have 'image_data' column instead of 'image_url'
-  // =====================================================
+// =====================================================
+// MIGRATION: Force recreate table with correct schema
+// This runs ONCE to fix the old 'image_data' column issue
+// =====================================================
+let migrationDone = false;
+
+async function migrateTable(): Promise<void> {
+  if (migrationDone) return;
   
-  const tableInfo = await sql`
-    SELECT column_name, data_type, is_nullable 
-    FROM information_schema.columns 
-    WHERE table_name = 'schedule_task_images'
-    ORDER BY ordinal_position
-  ` as Array<{ column_name: string; data_type: string; is_nullable: string }>;
-  
-  const columns = tableInfo.map(row => row.column_name);
-  const hasImageUrl = columns.includes('image_url');
-  const hasImageData = columns.includes('image_data');
-  
-  console.log('[Images] Current table columns:', columns);
-  
-  if (tableInfo.length > 0 && !hasImageUrl) {
-    // Table exists but has WRONG schema (old image_data column)
-    // Drop and recreate with correct schema
-    console.log('[Images] Detected old schema, recreating table...');
+  try {
+    // Check current columns
+    const tableInfo = await sql`
+      SELECT column_name FROM information_schema.columns 
+      WHERE table_name = 'schedule_task_images'
+    ` as Array<{ column_name: string }>;
     
-    await sql`DROP TABLE schedule_task_images CASCADE`;
+    const columns = tableInfo.map(r => r.column_name);
+    console.log('[Images] Current columns:', columns);
     
-    await sql`CREATE TABLE schedule_task_images (
-      id BIGSERIAL PRIMARY KEY,
-      scope_key TEXT NOT NULL,
-      task_id BIGINT NOT NULL,
-      image_url TEXT NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
-    )`;
+    // If table exists but missing 'image_url' column, recreate it
+    if (tableInfo.length > 0 && !columns.includes('image_url')) {
+      console.log('[Images] WRONG SCHEMA DETECTED! Dropping and recreating table...');
+      
+      // Drop the old table completely
+      await sql`DROP TABLE IF EXISTS schedule_task_images CASCADE`;
+      console.log('[Images] Old table dropped.');
+      
+      // Create new table with correct schema
+      await sql`
+        CREATE TABLE schedule_task_images (
+          id BIGSERIAL PRIMARY KEY,
+          scope_key TEXT NOT NULL,
+          task_id BIGINT NOT NULL,
+          image_url TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
+        )
+      `;
+      console.log('[Images] New table created with image_url column.');
+      
+      // Verify the new schema
+      const verify = await sql`
+        SELECT column_name FROM information_schema.columns 
+        WHERE table_name = 'schedule_task_images'
+      ` as Array<{ column_name: string }>;
+      console.log('[Images] Verified columns:', verify.map(r => r.column_name));
+    } else if (tableInfo.length === 0) {
+      // Table doesn't exist at all
+      await sql`
+        CREATE TABLE schedule_task_images (
+          id BIGSERIAL PRIMARY KEY,
+          scope_key TEXT NOT NULL,
+          task_id BIGINT NOT NULL,
+          image_url TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
+        )
+      `;
+      console.log('[Images] New table created.');
+    }
     
-    console.log('[Images] Table recreated with correct schema.');
-  } else if (tableInfo.length === 0) {
-    // Table doesn't exist, create it
-    await sql`CREATE TABLE schedule_task_images (
-      id BIGSERIAL PRIMARY KEY,
-      scope_key TEXT NOT NULL,
-      task_id BIGINT NOT NULL,
-      image_url TEXT NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      FOREIGN KEY (scope_key, task_id) REFERENCES schedule_task_entries(scope_key, id) ON DELETE CASCADE
-    )`;
-    console.log('[Images] Table created.');
+    // Create index
+    await sql`CREATE INDEX IF NOT EXISTS schedule_task_images_task_idx ON schedule_task_images(scope_key, task_id, created_at ASC)`;
+    
+    migrationDone = true;
+    console.log('[Images] Migration completed.');
+  } catch (error) {
+    console.error('[Images] Migration error:', error);
+    migrationDone = false; // Allow retry
+    throw error;
   }
-  // else: Table exists with correct schema, nothing to do
-  
-  await sql`CREATE INDEX IF NOT EXISTS schedule_task_images_task_idx ON schedule_task_images(scope_key, task_id, created_at ASC)`;
+}
+
+// Debug endpoint to force migration
+export async function PATCH() {
+  try {
+    migrationDone = false; // Reset flag to force re-migration
+    await migrateTable();
+    
+    // Return current table info
+    const tableInfo = await sql`
+      SELECT column_name, data_type, is_nullable 
+      FROM information_schema.columns 
+      WHERE table_name = 'schedule_task_images'
+      ORDER BY ordinal_position
+    ` as Array<{ column_name: string; data_type: string; is_nullable: string }>;
+    
+    return Response.json({ 
+      success: true, 
+      message: 'Table migrated successfully',
+      columns: tableInfo 
+    });
+  } catch (error) {
+    return Response.json({ 
+      error: error instanceof Error ? error.message : 'Migration failed' 
+    }, { status: 500 });
+  }
 }
 
 export async function GET(request: Request) {
@@ -81,7 +127,7 @@ export async function GET(request: Request) {
     return Response.json({ error: "Invalid parameters." }, { status: 400 });
   }
 
-  await ensureTable();
+  await migrateTable();
   const rows = (await sql`SELECT id, task_id, scope_key, image_url, created_at FROM schedule_task_images WHERE scope_key = ${scopeKey} AND task_id = ${taskId} ORDER BY created_at ASC`) as ImageRow[];
   
   const images = rows.map((row) => ({
@@ -112,7 +158,7 @@ export async function POST(request: Request) {
     return Response.json({ error: "Invalid image URL. Must be a Cloudinary URL." }, { status: 400 });
   }
 
-  await ensureTable();
+  await migrateTable();
 
   // Check current image count
   const countRows = (await sql`SELECT COUNT(*)::integer AS count FROM schedule_task_images WHERE scope_key = ${scopeKey} AND task_id = ${body.taskId}`) as Array<{ count: number }>;
@@ -168,7 +214,7 @@ export async function DELETE(request: Request) {
     return Response.json({ error: "Invalid parameters." }, { status: 400 });
   }
 
-  await ensureTable();
+  await migrateTable();
   const result = await sql`DELETE FROM schedule_task_images WHERE scope_key = ${scopeKey} AND id = ${imageId}`;
   
   // @ts-expect-error - rowCount is available on the result
