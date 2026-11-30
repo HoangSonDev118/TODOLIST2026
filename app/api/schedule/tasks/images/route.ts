@@ -36,15 +36,19 @@ async function migrateTable(): Promise<void> {
     const columns = tableInfo.map(r => r.column_name);
     console.log('[Images] Current columns:', columns);
     
-    // If table exists but missing 'image_url' column, recreate it
-    if (tableInfo.length > 0 && !columns.includes('image_url')) {
-      console.log('[Images] WRONG SCHEMA DETECTED! Dropping and recreating table...');
+    const hasImageData = columns.includes('image_data');
+    const hasImageUrl = columns.includes('image_url');
+    
+    // If table has the OLD 'image_data' column, ALWAYS recreate
+    // Also recreate if table is missing 'image_url'
+    if (hasImageData || (tableInfo.length > 0 && !hasImageUrl)) {
+      console.log('[Images] WRONG SCHEMA DETECTED! Dropping and recreating table...', { hasImageData, hasImageUrl });
       
       // Drop the old table completely
       await sql`DROP TABLE IF EXISTS schedule_task_images CASCADE`;
       console.log('[Images] Old table dropped.');
       
-      // Create new table with correct schema
+      // Create new table with correct schema (ONLY image_url, NO image_data)
       await sql`
         CREATE TABLE schedule_task_images (
           id BIGSERIAL PRIMARY KEY,
@@ -90,7 +94,7 @@ async function migrateTable(): Promise<void> {
   }
 }
 
-// Debug endpoint to force migration
+// Debug/Force-migration endpoint
 export async function PATCH() {
   try {
     migrationDone = false; // Reset flag to force re-migration
